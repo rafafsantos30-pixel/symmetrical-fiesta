@@ -1,0 +1,198 @@
+name: REDLINE Performance 2.11.22 - Windows
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+      - master
+    paths:
+      - '**/*.zip'
+      - '.github/workflows/build-windows.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build REDLINE Windows EXE
+    runs-on: windows-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Locate and validate REDLINE ZIP
+        id: source
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $workspace = $env:GITHUB_WORKSPACE
+          $candidates = @(
+            Get-ChildItem -LiteralPath $workspace -Filter '*.zip' -File -Recurse -Force |
+            Where-Object { $_.FullName -notmatch '[\\/](\.git|node_modules|release|REDLINE-ARTIFACTS)[\\/]' }
+          )
+
+          if ($candidates.Count -eq 0) {
+            throw 'Nenhum ZIP foi enviado ao repositorio.'
+          }
+
+          $valid = @()
+          $index = 0
+
+          foreach ($archive in $candidates) {
+            $index++
+            $extract = Join-Path $env:RUNNER_TEMP "redline-candidate-$index"
+            if (Test-Path -LiteralPath $extract) {
+              Remove-Item -LiteralPath $extract -Recurse -Force
+            }
+            New-Item -ItemType Directory -Path $extract -Force | Out-Null
+
+            try {
+              Expand-Archive -LiteralPath $archive.FullName -DestinationPath $extract -Force -ErrorAction Stop
+
+              $packages = @(
+                Get-ChildItem -LiteralPath $extract -Filter 'package.json' -File -Recurse -Force |
+                Where-Object { $_.FullName -notmatch '[\\/](node_modules|\.git)[\\/]' }
+              )
+
+              foreach ($packageFile in $packages) {
+                $project = $packageFile.Directory.FullName
+                $pkg = Get-Content -LiteralPath $packageFile.FullName -Raw | ConvertFrom-Json
+
+                if ($pkg.name -ne 'redline-performance' -or $pkg.version -ne '2.11.22') { continue }
+                if (-not $pkg.scripts.'dist:win') { continue }
+
+                $required = @(
+                  'index.html',
+                  'vite.config.js',
+                  'src/main.jsx',
+                  'src/game-launch-merge.mjs',
+                  'src/running-games.mjs',
+                  'src/styles.css',
+                  'src/visual-refresh.css',
+                  'src/premium-red-theme.css',
+                  'src/visual-premium-overhaul.css',
+                  'electron/main.cjs',
+                  'electron/preload.cjs',
+                  'assets/redline.ico',
+                  'src/assets/redline.webp',
+                  'public/redline.webp'
+                )
+
+                $complete = $true
+                foreach ($file in $required) {
+                  if (-not (Test-Path -LiteralPath (Join-Path $project $file))) {
+                    Write-Warning "ZIP $($archive.Name): arquivo ausente: $file"
+                    $complete = $false
+                    break
+                  }
+                }
+                if (-not $complete) { continue }
+
+                $mainSource = Get-Content -LiteralPath (Join-Path $project 'src/main.jsx') -Raw
+                $themeSource = Get-Content -LiteralPath (Join-Path $project 'src/premium-red-theme.css') -Raw
+
+                if ($mainSource -notmatch 'function GameSearch' -or
+                    $mainSource -notmatch 'Pesquisar jogo para otimizar' -or
+                    $themeSource -notmatch 'RUBY LIQUID GLASS ART DIRECTION' -or
+                    $themeSource -notmatch 'nav-item\.active > svg') {
+                  Write-Warning "ZIP $($archive.Name): nao contem a interface REDLINE atualizada."
+                  continue
+                }
+
+                $valid += [pscustomobject]@{
+                  Archive = $archive.FullName
+                  Project = $project
+                  Version = $pkg.version
+                  Modified = $archive.LastWriteTimeUtc
+                }
+                Write-Host "ZIP REDLINE VALIDADO: $($archive.Name)"
+              }
+            }
+            catch {
+              Write-Warning "ZIP ignorado ($($archive.Name)): $($_.Exception.Message)"
+            }
+          }
+
+          if ($valid.Count -eq 0) {
+            throw 'Nenhum ZIP valido com REDLINE 2.11.22 e a interface atualizada foi encontrado.'
+          }
+
+          $selected = $valid | Sort-Object Modified -Descending | Select-Object -First 1
+          $destination = Join-Path $env:RUNNER_TEMP 'REDLINE-WINDOWS-SOURCE'
+
+          if (Test-Path -LiteralPath $destination) {
+            Remove-Item -LiteralPath $destination -Recurse -Force
+          }
+          New-Item -ItemType Directory -Path $destination -Force | Out-Null
+          Get-ChildItem -LiteralPath $selected.Project -Force | Copy-Item -Destination $destination -Recurse -Force
+
+          "project_dir=$destination" >> $env:GITHUB_OUTPUT
+          "version=$($selected.Version)" >> $env:GITHUB_OUTPUT
+
+          Write-Host 'Projeto REDLINE extraido e validado.'
+
+      - name: Install project dependencies
+        shell: pwsh
+        env:
+          PROJECT_DIR: ${{ steps.source.outputs.project_dir }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Set-Location -LiteralPath $env:PROJECT_DIR
+          npm install --include=dev --no-audit --no-fund --no-progress
+          if ($LASTEXITCODE -ne 0) {
+            throw "npm install falhou: $LASTEXITCODE"
+          }
+
+      - name: Run tests, Vite build and package Windows app
+        shell: pwsh
+        env:
+          PROJECT_DIR: ${{ steps.source.outputs.project_dir }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Set-Location -LiteralPath $env:PROJECT_DIR
+          npm run dist:win
+          if ($LASTEXITCODE -ne 0) {
+            throw "Build REDLINE falhou: $LASTEXITCODE"
+          }
+
+      - name: Verify Windows executable
+        shell: pwsh
+        env:
+          PROJECT_DIR: ${{ steps.source.outputs.project_dir }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $release = Join-Path $env:PROJECT_DIR 'release'
+          if (-not (Test-Path -LiteralPath $release)) {
+            throw 'A pasta release nao foi criada.'
+          }
+
+          $executables = @(
+            Get-ChildItem -LiteralPath $release -Filter '*.exe' -File |
+            Where-Object { $_.Length -gt 1MB }
+          )
+
+          if ($executables.Count -eq 0) {
+            throw 'Nenhum EXE portatil valido foi gerado.'
+          }
+
+          foreach ($exe in $executables) {
+            Write-Host "EXE: $($exe.Name)"
+            Write-Host "Tamanho: $([math]::Round($exe.Length / 1MB, 2)) MB"
+          }
+
+      - name: Upload REDLINE Windows EXE
+        uses: actions/upload-artifact@v4
+        with:
+          name: REDLINE-Performance-${{ steps.source.outputs.version }}-Windows
+          path: ${{ steps.source.outputs.project_dir }}/release/*.exe
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30
